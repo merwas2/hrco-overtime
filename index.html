@@ -998,34 +998,71 @@ const sb = (() => {
 
   return {
     from: (table) => ({
-      select: (cols="*") => api(table + "?select=" + cols),
-      // Supabase/PostgREST caps a plain SELECT at 1000 rows.
-      // selectAll pages through the whole table with Range headers.
+      // ⚠️ Supabase/PostgREST caps a plain SELECT (default 1000 rows) and
+      // returns the truncated set WITHOUT any error. That silently hid new
+      // records once the table passed 1000 rows. To make that impossible to
+      // reintroduce, `select` is a deliberate alias of `selectAll` — every
+      // read in this app pages through the full result set.
+      // Do NOT reinstate an unpaged select.
+      select: function(cols="*"){ return this.selectAll(cols); },
+      selectWhere: function(cols, filter){ return this.selectAll(cols, "id.asc", filter); },
+
+      // Reads a whole table/filtered set by paging with Range headers.
+      // Termination does NOT assume the server's page size: it keeps going
+      // until a page comes back empty, and advances by the number of rows
+      // actually received. So it stays correct even if Supabase changes its
+      // max-rows limit (e.g. to 500), which a `length < PAGE` check would
+      // silently truncate on.
       selectAll: async (cols="*", order="id.asc", filter="") => {
-        const PAGE = 1000;
-        let all = [], from = 0;
+        const PAGE = 1000;           // how many we ASK for per request
+        const HARD_CAP = 200000;     // refuse to spin forever
+        let all = [], from = 0, total = null, prevFingerprint = null;
         for(let guard=0; guard<500; guard++){
           const url = SUPABASE_URL + "/rest/v1/" + table + "?select=" + cols + "&order=" + order + (filter ? "&" + filter : "");
+          const h = { ...headers, "Range-Unit": "items", "Range": from + "-" + (from + PAGE - 1) };
+          // Ask for the exact total once, on the first page. Supabase returns
+          // it in Content-Range at no extra request, which lets us stop as
+          // soon as we hold every row instead of probing with a spare call.
+          if(from === 0) h["Prefer"] = "count=exact";
           let r, d;
           try {
-            r = await fetch(url, { headers: {
-              ...headers,
-              "Range-Unit": "items",
-              "Range": from + "-" + (from + PAGE - 1)
-            }});
+            r = await fetch(url, { headers: h });
             d = await r.json();
           } catch(err){
             return { ok:false, status:0, data:{ message:String(err) } };
           }
           if(!r.ok) return { ok:false, status:r.status, data:d };
+          if(from === 0){
+            const n = parseInt(((r.headers.get("content-range")||"").split("/")[1]||"").trim());
+            if(!isNaN(n)) total = n;   // null if the header is missing/"*"
+          }
           const arr = Array.isArray(d) ? d : [];
+          if(arr.length === 0) break;              // done — no more rows
+
+          // Safety net: if the server ignored our Range header it would hand
+          // back the same first page forever. Detect that and stop loudly
+          // rather than looping or duplicating rows.
+          const fingerprint = JSON.stringify(arr[0]);
+          if(prevFingerprint !== null && fingerprint === prevFingerprint){
+            console.error("⚠️ الترقيم لا يتقدّم — الخادم يتجاهل ترويسة Range. تم إيقاف القراءة عند " + all.length + " صف.");
+            return { ok:false, status:r.status,
+                     data:{ message:"pagination not advancing (Range header ignored)" } };
+          }
+          prevFingerprint = fingerprint;
+
           all = all.concat(arr);
-          if(arr.length < PAGE) break;
-          from += PAGE;
+          from += arr.length;                      // advance by what we GOT
+          // Exact total known and reached → finished, no probe request needed.
+          // If the header was unavailable, we fall back to stopping on the
+          // first empty page above, which is correct for any page size.
+          if(total !== null && all.length >= total) break;
+          if(all.length >= HARD_CAP){
+            console.error("⚠️ تجاوز حد القراءة (" + HARD_CAP + " صف) — توقف.");
+            break;
+          }
         }
         return { ok:true, status:200, data:all };
       },
-      selectWhere: (cols, filter) => api(table + "?select=" + cols + "&" + filter),
       insert: (body) => api(table, { method:"POST", body: JSON.stringify(body) }),
       upsert: (body) => api(table, { method:"POST",
         headers: {...headers, "Prefer":"return=representation,resolution=merge-duplicates"},
