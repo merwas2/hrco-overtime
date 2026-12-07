@@ -999,6 +999,32 @@ const sb = (() => {
   return {
     from: (table) => ({
       select: (cols="*") => api(table + "?select=" + cols),
+      // Supabase/PostgREST caps a plain SELECT at 1000 rows.
+      // selectAll pages through the whole table with Range headers.
+      selectAll: async (cols="*", order="id.asc") => {
+        const PAGE = 1000;
+        let all = [], from = 0;
+        for(let guard=0; guard<500; guard++){
+          const url = SUPABASE_URL + "/rest/v1/" + table + "?select=" + cols + "&order=" + order;
+          let r, d;
+          try {
+            r = await fetch(url, { headers: {
+              ...headers,
+              "Range-Unit": "items",
+              "Range": from + "-" + (from + PAGE - 1)
+            }});
+            d = await r.json();
+          } catch(err){
+            return { ok:false, status:0, data:{ message:String(err) } };
+          }
+          if(!r.ok) return { ok:false, status:r.status, data:d };
+          const arr = Array.isArray(d) ? d : [];
+          all = all.concat(arr);
+          if(arr.length < PAGE) break;
+          from += PAGE;
+        }
+        return { ok:true, status:200, data:all };
+      },
       selectWhere: (cols, filter) => api(table + "?select=" + cols + "&" + filter),
       insert: (body) => api(table, { method:"POST", body: JSON.stringify(body) }),
       upsert: (body) => api(table, { method:"POST",
@@ -1042,7 +1068,7 @@ async function loadAll(){
   showLoading(true);
   try {
     // Load workers
-    const wRes = await sb.from("workers").select("*");
+    const wRes = await sb.from("workers").selectAll("*", "id.asc");
     if(!wRes.ok){ showDbError("❌ خطأ في الاتصال بقاعدة البيانات — تحقق من SUPABASE_URL و SUPABASE_KEY"); showLoading(false); return false; }
     workers = {};
     (wRes.data||[]).forEach(w => {
@@ -1050,7 +1076,8 @@ async function loadAll(){
     });
 
     // Load all entries
-    const eRes = await sb.from("overtime_entries").select("*");
+    const eRes = await sb.from("overtime_entries").selectAll("*", "id.asc");
+    if(!eRes.ok){ showDbError("❌ تعذّر تحميل السجلات من قاعدة البيانات"); showLoading(false); return false; }
     entries = {};
     (eRes.data||[]).forEach(e => {
       if(!entries[e.worker_id]) entries[e.worker_id] = {};
@@ -1066,6 +1093,7 @@ async function loadAll(){
       });
     });
     dbReady = true;
+    console.log("✅ تم التحميل: " + Object.keys(workers).length + " موظف، " + (eRes.data||[]).length + " سجل");
     buildProjectsList();
     showLoading(false);
     return true;
@@ -1498,8 +1526,8 @@ async function addEntry(){
     const msg = res?.data?.message||res?.data?.hint||"";
     return toast("❌ فشل الحفظ" + (msg?" — "+msg:""));
   }
-  const p=getPeriod(periodOffset);
-  getEnt(currentUser,p.key).push(entry);
+  // Push into the bucket the entry's OWN date belongs to (not the viewed period)
+  getEnt(currentUser, periodKeyFromDate(entry.date)).push(entry);
   buildProjectsList();
   showLoading(false);
   document.getElementById("entryHours").value="";
