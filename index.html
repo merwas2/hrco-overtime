@@ -1001,11 +1001,11 @@ const sb = (() => {
       select: (cols="*") => api(table + "?select=" + cols),
       // Supabase/PostgREST caps a plain SELECT at 1000 rows.
       // selectAll pages through the whole table with Range headers.
-      selectAll: async (cols="*", order="id.asc") => {
+      selectAll: async (cols="*", order="id.asc", filter="") => {
         const PAGE = 1000;
         let all = [], from = 0;
         for(let guard=0; guard<500; guard++){
-          const url = SUPABASE_URL + "/rest/v1/" + table + "?select=" + cols + "&order=" + order;
+          const url = SUPABASE_URL + "/rest/v1/" + table + "?select=" + cols + "&order=" + order + (filter ? "&" + filter : "");
           let r, d;
           try {
             r = await fetch(url, { headers: {
@@ -1046,6 +1046,81 @@ let currentUser=null, currentRole=null, loginType="worker";
 let periodOffset=0, filterWorker=null, editingE=null, delWorkerKey=null;
 let reportType="daily", reportData=[], reportMeta={};
 let dbReady = false;
+// ---- Lazy loading state ----
+// On open we load only the current + previous period. Older ranges are
+// fetched on demand (reports / paging back), so startup stays fast and
+// constant no matter how large the table grows.
+let loadedFrom = null;      // Date — earliest date currently in memory
+let avatarsLoaded = false;  // worker photos are supervisor-only, loaded lazily
+const PERIODS_ON_OPEN = 2;  // current period + 1 previous
+
+// Start date (26th) of the period at the given offset from the current one
+function periodStartDate(offset){
+  const n = new Date();
+  return new Date(n.getFullYear(), n.getMonth()-1+offset, 26);
+}
+// Date -> "yyyy/mm/dd" (zero-padded, matches how dates are stored)
+function dateToDbStr(d){
+  return d.getFullYear() + "/" + String(d.getMonth()+1).padStart(2,"0") + "/" + String(d.getDate()).padStart(2,"0");
+}
+// Map a DB row to the in-memory entry shape (single source of truth)
+function mapEntryRow(e){
+  return {
+    id: e.id, date: e.date, hours: e.hours,
+    project: e.project, city: e.city,
+    food: e.food, status: e.status,
+    timeFrom: e.time_from||"", timeTo: e.time_to||"",
+    approved_at: e.approved_at||"", approved_by: e.approved_by||"",
+    notes: e.notes||""
+  };
+}
+// Merge freshly fetched rows into `entries`, skipping ones already held
+function mergeEntryRows(rows){
+  const seen = new Set();
+  Object.values(entries).forEach(byPeriod =>
+    Object.values(byPeriod).forEach(list =>
+      list.forEach(e => seen.add(String(e.id)))));
+  let added = 0;
+  (rows||[]).forEach(e => {
+    if(seen.has(String(e.id))) return;
+    const pk = periodKeyFromDate(e.date);
+    if(!entries[e.worker_id]) entries[e.worker_id] = {};
+    if(!entries[e.worker_id][pk]) entries[e.worker_id][pk] = [];
+    entries[e.worker_id][pk].push(mapEntryRow(e));
+    added++;
+  });
+  return added;
+}
+// Make sure every entry from `fromDate` onward is in memory.
+// Fetches only the missing older slice, once.
+async function ensureRange(fromDate){
+  if(!dbReady) return true;
+  if(!loadedFrom || fromDate >= loadedFrom) return true;
+  const fromStr = dateToDbStr(fromDate);
+  const toStr   = dateToDbStr(loadedFrom);
+  showLoading(true);
+  const res = await sb.from("overtime_entries")
+    .selectAll("*", "id.asc", "date=gte." + fromStr + "&date=lt." + toStr);
+  showLoading(false);
+  if(!res.ok){
+    console.error("ensureRange failed:", res);
+    toast("❌ تعذّر جلب سجلات الفترة الأقدم — تحقق من الاتصال");
+    return false;
+  }
+  const added = mergeEntryRows(res.data);
+  loadedFrom = fromDate;
+  console.log("📥 جلب الفترة الأقدم: +" + added + " سجل (من " + fromStr + ")");
+  return true;
+}
+// Worker photos: only the supervisor screens show them (8 KB), so skip
+// them on the main load and fetch once when a supervisor signs in.
+async function ensureAvatars(){
+  if(avatarsLoaded) return;
+  const res = await sb.from("workers").selectAll("id,avatar", "id.asc");
+  if(!res.ok) return;
+  (res.data||[]).forEach(w => { if(workers[w.id]) workers[w.id].avatar = w.avatar||""; });
+  avatarsLoaded = true;
+}
 
 function t(k){ return TR[lang][k]||TR.ar[k]||k; }
 function saveLang(){ localStorage.setItem("ot_lang", lang); }
@@ -1067,33 +1142,35 @@ function showDbError(msg){
 async function loadAll(){
   showLoading(true);
   try {
-    // Load workers
-    const wRes = await sb.from("workers").selectAll("*", "id.asc");
+    // Both requests are independent — run them at the same time so startup
+    // costs one round trip instead of two.
+    // Workers come without the base64 photo (photos load lazily for supervisors).
+    // Entries cover only the current + previous period; older ranges are
+    // fetched on demand by ensureRange().
+    const startDate = periodStartDate(-(PERIODS_ON_OPEN - 1));
+    const [wRes, eRes] = await Promise.all([
+      sb.from("workers").selectAll("id,name,role,pin,notes,suspended", "id.asc"),
+      sb.from("overtime_entries").selectAll("*", "id.asc", "date=gte." + dateToDbStr(startDate))
+    ]);
     if(!wRes.ok){ showDbError("❌ خطأ في الاتصال بقاعدة البيانات — تحقق من SUPABASE_URL و SUPABASE_KEY"); showLoading(false); return false; }
+    const prevAvatars = {};
+    Object.entries(workers).forEach(([k,w]) => { if(w.avatar) prevAvatars[k] = w.avatar; });
     workers = {};
     (wRes.data||[]).forEach(w => {
-      workers[w.id] = { name:w.name, role:w.role, pin:w.pin, avatar:w.avatar||"", notes:w.notes||"", suspended:!!w.suspended };
+      workers[w.id] = { name:w.name, role:w.role, pin:w.pin, avatar:prevAvatars[w.id]||"", notes:w.notes||"", suspended:!!w.suspended };
     });
 
-    // Load all entries
-    const eRes = await sb.from("overtime_entries").selectAll("*", "id.asc");
     if(!eRes.ok){ showDbError("❌ تعذّر تحميل السجلات من قاعدة البيانات"); showLoading(false); return false; }
+    loadedFrom = startDate;
     entries = {};
     (eRes.data||[]).forEach(e => {
       if(!entries[e.worker_id]) entries[e.worker_id] = {};
       const pk = periodKeyFromDate(e.date);
       if(!entries[e.worker_id][pk]) entries[e.worker_id][pk] = [];
-      entries[e.worker_id][pk].push({
-        id: e.id, date: e.date, hours: e.hours,
-        project: e.project, city: e.city,
-        food: e.food, status: e.status,
-        timeFrom: e.time_from||"", timeTo: e.time_to||"",
-        approved_at: e.approved_at||"", approved_by: e.approved_by||"",
-        notes: e.notes||""
-      });
+      entries[e.worker_id][pk].push(mapEntryRow(e));
     });
     dbReady = true;
-    console.log("✅ تم التحميل: " + Object.keys(workers).length + " موظف، " + (eRes.data||[]).length + " سجل");
+    console.log("✅ تم التحميل: " + Object.keys(workers).length + " موظف، " + (eRes.data||[]).length + " سجل (من " + dateToDbStr(startDate) + ")");
     buildProjectsList();
     showLoading(false);
     return true;
@@ -1396,6 +1473,8 @@ async function showApp(role){
   // Refresh data from Supabase on login
   showLoading(true);
   await loadAll();
+  // Worker photos are only shown on supervisor screens — fetch them there only
+  if(role==="supervisor") await ensureAvatars();
   buildWorkerSel();
   if(role==="worker") buildDateSelect();
   showLoading(false);
@@ -1409,7 +1488,13 @@ function logout(){
   document.getElementById("mainApp").style.display="none";
   ["workerSelect","workerPass","supervisorPass"].forEach(id=>document.getElementById(id).value="");
 }
-function changePeriod(dir){periodOffset+=dir;refreshPeriod();if(currentRole==="worker")renderWT();else renderSO();}
+async function changePeriod(dir){
+  periodOffset+=dir;
+  // Paging back past what's loaded? fetch that period first
+  await ensureRange(periodStartDate(periodOffset));
+  refreshPeriod();
+  if(currentRole==="worker")renderWT();else renderSO();
+}
 function showWorkerTab(tab){
   ["wtab1","wtab2"].forEach((id,i)=>document.getElementById(id).classList.toggle("active",(i===0&&tab==="entries")||(i===1&&tab==="myreports")));
   document.getElementById("wEntries").className="tab-section"+(tab==="entries"?" active":"");
@@ -2224,10 +2309,12 @@ function getDateRange(){
     return{from:fd,to:td,label:""+y};
   }
 }
-function generateReport(){
+async function generateReport(){
   const selWks=Object.keys(workers).filter(k=>document.getElementById("wcb_"+k)?.checked);
   if(!selWks.length)return toast(t("errSelWorkers"));
   const range=getDateRange();
+  // Older than what's in memory? fetch the missing slice first
+  if(!await ensureRange(range.from)) return;
   reportData=[];
   selWks.forEach(wk=>{
     const allEnt=[];
@@ -2403,7 +2490,7 @@ function updateMyDateUI(){
     </div>`;
   }
 }
-function generateMyReport(){
+async function generateMyReport(){
   const now=new Date(),yyyy=now.getFullYear(),mm=now.getMonth()+1,isoToday=getTodayISO();
   let from,to,rangeLabel;
   if(myRType==="daily"){const d=document.getElementById("myRDate")?.value||isoToday;from=new Date(d);from.setHours(0,0,0,0);to=new Date(d);to.setHours(23,59,59,999);rangeLabel=isoToDisplay(d);}
@@ -2417,6 +2504,8 @@ function generateMyReport(){
     const f=document.getElementById("myRFrom")?.value||isoToday,t2=document.getElementById("myRTo")?.value||isoToday;
     from=new Date(f);from.setHours(0,0,0,0);to=new Date(t2);to.setHours(23,59,59,999);rangeLabel=isoToDisplay(f)+" – "+isoToDisplay(t2);
   }
+  // Older than what's in memory? fetch the missing slice first
+  if(!await ensureRange(from)) return;
   const allEnt=[];
   if(entries[currentUser])Object.values(entries[currentUser]).forEach(list=>allEnt.push(...list));
   const data=allEnt.filter(e=>{const d=dateStrToObj(e.date);return d>=from&&d<=to;}).sort((a,b)=>a.date.localeCompare(b.date));
